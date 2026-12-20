@@ -54,6 +54,7 @@ async function main(): Promise<void> {
         "  openflow checkpoint verify [--session <id>] [--workspace <dir>]",
         "  openflow worktree <list|create|diff|merge|remove> [task-id]",
         "  openflow replay <trajectory.jsonl> [--fork-step <n>]",
+        "  openflow eval [all|task|safety|context|trajectory] [--output <dir>] [--workspace <dir>]",
       ].join("\n"),
     );
     return;
@@ -143,6 +144,29 @@ async function main(): Promise<void> {
         branch_steps: record.steps.slice(forkStep),
       });
       console.log(JSON.stringify(res.diff, null, 2));
+    } finally {
+      await engine.close();
+    }
+    return;
+  }
+
+  if (command === "eval") {
+    const dimRaw = positional[0] ?? "all";
+    if (!["all", "task", "safety", "context", "trajectory"].includes(dimRaw)) {
+      throw new Error("Usage: openflow eval [all|task|safety|context|trajectory] [--output <dir>]");
+    }
+    const outputDir = flags.get("output");
+    const preregistered = flags.get("preregistered") === true;
+    const engine = new RustEngineClient({ workspace });
+    try {
+      const res = await engine.runEval(
+        dimRaw as "all" | "task" | "safety" | "context" | "trajectory",
+        {
+          outputDir: typeof outputDir === "string" ? path.resolve(outputDir) : undefined,
+          preregistered,
+        },
+      );
+      console.log(JSON.stringify(res, null, 2));
     } finally {
       await engine.close();
     }

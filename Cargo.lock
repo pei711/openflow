@@ -435,6 +435,21 @@ dependencies = [
  "anyhow",
  "clap",
  "openflow-core",
+ "openflow-eval",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "openflow-eval"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "openflow-core",
  "serde",
  "serde_json",
  "tempfile",

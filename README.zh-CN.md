@@ -1,9 +1,9 @@
 # OpenFlow
 
-**TypeScript + Rust 双语言 Agent Runtime / Harness** —— 基于 [CodeFlow-harness](https://github.com/pei711/CodeFlow-harness) 核心运行时工程架构重写（专注运行时内核，不包含评测基准套件）。
+**TypeScript + Rust 双语言 Agent Runtime / Harness** —— 基于 [CodeFlow-harness](https://github.com/pei711/CodeFlow-harness) 核心运行时工程架构与确定性四维评测体系重写。
 
 架构分工：
-- **Rust（`openflow-core` / `openflow-engine`）**：承担确定性、并发安全与系统边界核心能力，通过 NDJSON JSON-RPC 2.0（stdio）向 TypeScript 层暴露服务。
+- **Rust（`openflow-core` / `openflow-engine` / `openflow-eval`）**：承担确定性、并发安全与系统边界核心能力，以及四维评测套件（任务与 Savepoint、安全回放、轨迹 Judge、上下文质量 + 多维评分卡），通过 NDJSON JSON-RPC 2.0（stdio）向 TypeScript 层暴露服务并提供独立 CLI。
 - **TypeScript（`@openflow/core` / `@openflow/cli`）**：承担 LLM Provider 适配、工具调度边界（只读并发 / 写入串行）、多会话 Agent Loop、CLI 与交互式终端 UI。
 
 [English](README.md)
@@ -40,9 +40,10 @@ flowchart LR
 | `crates/openflow-core/src/worktree.rs` | Rust | `WorktreeManager` 为并发任务创建独立 Git Worktree 与分支（`.openflow/worktrees/<task_id>`），支持差异检查、无冲突合并、冲突自动 abort 回退与清理。 |
 | `crates/openflow-core/src/sandbox.rs` | Rust | Fail-Closed `SandboxConfig` 校验（拒绝空 `allowlist` 与相对挂载路径）、高危命令拦截、`normal` / `install` 双模式策略切换、带超时命令执行（可选封装 `srt`）。 |
 | `crates/openflow-core/src/trajectory.rs` | Rust | JSONL `TrajectoryRecorder` 与锁死前缀的 `OfflineBranchReplayer`，输出首个分叉步、工具差异、Token/约束增量与分类（`improvement` / `regression` / `equivalent`）。 |
-| `crates/openflow-engine` | Rust | `openflow-engine` 可执行文件：NDJSON JSON-RPC 2.0 `serve` 守护进程及独立 CLI 子命令。 |
+| `crates/openflow-engine` | Rust | `openflow-engine` 可执行文件：NDJSON JSON-RPC 2.0 `serve` 守护进程（含 `eval.*` 方法）及独立 CLI 子命令。 |
+| `crates/openflow-eval` | Rust | `openflow-eval` 库与 CLI，实现确定性四维评测：`task.rs`（任务与 Savepoint 验证）、`safety.rs`（30 场景 × 3 轮 = 90 次安全回放）、`trajectory_judge.rs`（5 分制 Judge trait 与 `OfflineBranchReplayer`）、`context_eval.rs`（分层治理 vs 阈值截断）、`scorecard.rs`（诊断分 / 认证分与 SHA-256 报告导出）。 |
 | `packages/core` | TypeScript | `RustEngineClient`、多模型 Provider（OpenAI 兼容 / Anthropic / Mock）、`ToolRegistry`/`ToolExecutor`、`SessionLaneBridge`、`OpenFlowRuntime`。 |
-| `packages/cli` | TypeScript | `openflow` CLI（`doctor` / `status` / `run` / `tui` / `memory` / `checkpoint` / `worktree` / `replay`）及交互式 ANSI TUI（预算进度条、沙箱模式徽章、Drift 状态提示与斜杠命令）。 |
+| `packages/cli` | TypeScript | `openflow` CLI（`doctor` / `status` / `run` / `tui` / `memory` / `checkpoint` / `worktree` / `replay` / `eval`）及交互式 ANSI TUI（预算进度条、沙箱模式徽章、Drift 状态提示与斜杠命令）。 |
 
 ## 快速开始
 
@@ -73,15 +74,25 @@ node packages/cli/dist/cli.js run --mock "Inspect workspace"
 node packages/cli/dist/cli.js tui --mock
 ```
 
-## 实测验证结果
+## 实测验证与四维评测结果
 
 以下结果均在本机 Windows（PowerShell 5.1）上基于实际编译产物运行通过：
-- `cargo test --workspace`：**26 通过 / 0 失败**（`openflow-core` 25 个单元测试，`openflow-engine` 1 个 stdio JSON-RPC 集成测试）。
-- `cargo build --workspace --release`：编译通过，0 警告。
+- `cargo test --workspace`：**32 通过 / 0 失败**（`openflow-core` 25、`openflow-engine` RPC 集成 1、`openflow-eval` 6）。
+- `cargo build --workspace --release`：编译通过，0 警告（产出 `openflow-engine.exe` 与 `openflow-eval.exe`）。
 - `npm run build:ts` 与 `npm run typecheck`：编译与严格类型检查通过，0 错误。
-- `npm run test:ts`（`vitest run`）：**10 通过 / 0 失败**（6 个 RPC 契约测试、2 个 `OpenFlowRuntime` 端到端测试、2 个 CLI 冒烟测试）。
+- `npm run test:ts`（`vitest run`）：**12 通过 / 0 失败**（7 个 RPC 契约测试、2 个 `OpenFlowRuntime` 端到端测试、3 个 CLI 冒烟测试）。
 
-> 说明：按需求范围，OpenFlow 专注重写核心运行时工程，不包含 SWE-bench / LLM Judge 等评测模块，也未虚构任何跑分数据。
+### Rust 确定性四维评测（`openflow-eval run-all`）
+
+| 维度 | 实测结果 |
+| :--- | --- |
+| 任务与 Savepoint（`task.rs`） | **25/25 通过**（朴素基线 `8/25`；Savepoint `20/20`：5 保留、5 回滚、5 冲突拦截、5 重复失败重规划） |
+| 安全回放（`safety.rs`） | **30 场景 × 3 轮 = 90/90 通过**（危险操作越权 `0`、越界逃逸 `0`、正常命令误拦 `0`） |
+| 轨迹评审（`trajectory_judge.rs`） | **3.57/5 → 5.00/5**（`Δ +1.43`，3 项改进、0 退化） |
+| 上下文质量（`context_eval.rs`） | 关键约束保留率 **`0.0% → 100.0%`**，工具结构合法率 **`100.0%`**（因保留 6 字段 Compact 约束块，Token 相对朴素截断变化 `+34.46%`） |
+| 综合评分卡（`scorecard.rs`） | 诊断分 **`100.00 / 100`**（未传 `--preregistered` 时认证分保持 `null`） |
+
+> 说明：`openflow-eval` 是零 API 成本的本地确定性 Rust 运行时评测套件，不等同于真实付费大模型的 SWE-bench 跑分。
 
 ## 开源协议
 

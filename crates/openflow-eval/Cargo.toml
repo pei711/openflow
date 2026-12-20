@@ -1,0 +1,28 @@
+[package]
+name = "openflow-eval"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Four-dimensional Rust evaluation suite (Task, Safety, Trajectory, Context) and scorecard for OpenFlow"
+
+[lib]
+name = "openflow_eval"
+path = "src/lib.rs"
+
+[[bin]]
+name = "openflow-eval"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+openflow-core = { path = "../openflow-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+
+[dev-dependencies]
+tempfile = "3"

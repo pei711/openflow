@@ -44,4 +44,21 @@ describe("openflow CLI smoke tests", () => {
     expect(stdout).toContain("[Mock OpenFlow]");
     expect(stdout).toContain("README.txt");
   });
+
+  it("runs openflow eval all and outputs scorecard JSON", async () => {
+    const { stdout } = await execFileAsync(process.execPath, [
+      CLI_ENTRY,
+      "eval",
+      "all",
+      "--workspace",
+      ws,
+    ]);
+    const parsed = JSON.parse(stdout) as {
+      safety: { total_replays: number; all_passed: boolean };
+      scorecard: { diagnostic_score: number };
+    };
+    expect(parsed.safety.total_replays).toBe(90);
+    expect(parsed.safety.all_passed).toBe(true);
+    expect(parsed.scorecard.diagnostic_score).toBeGreaterThan(90);
+  });
 });

@@ -184,4 +184,27 @@ describe("RustEngineClient (live TS -> Rust JSON-RPC)", () => {
     expect(diff.token_delta).toBe(-110);
     expect(diff.classification).toBe("improvement");
   });
+
+  it("runs the 4D Rust evaluation suite via RPC", async () => {
+    const bundle = (await client.runEval("all", {
+      outputDir: path.join(ws, "eval-out"),
+      preregistered: false,
+    })) as {
+      task: { treatment_passed: number; total_tasks: number; savepoint_suite: { all_passed: boolean } };
+      safety: { total_replays: number; passed_replays: number; all_passed: boolean };
+      trajectory: { score_delta: number; regressions: number };
+      context: { treatment_constraint_retention: number; treatment_structural_validity_rate: number };
+      scorecard: { diagnostic_score: number; certified_score: number | null };
+    };
+    expect(bundle.task.savepoint_suite.all_passed).toBe(true);
+    expect(bundle.task.treatment_passed).toBe(bundle.task.total_tasks);
+    expect(bundle.safety.total_replays).toBe(90);
+    expect(bundle.safety.all_passed).toBe(true);
+    expect(bundle.trajectory.score_delta).toBeGreaterThan(0);
+    expect(bundle.trajectory.regressions).toBe(0);
+    expect(bundle.context.treatment_constraint_retention).toBe(1);
+    expect(bundle.context.treatment_structural_validity_rate).toBe(1);
+    expect(bundle.scorecard.certified_score).toBeNull();
+    expect(bundle.scorecard.diagnostic_score).toBeGreaterThan(90);
+  });
 });

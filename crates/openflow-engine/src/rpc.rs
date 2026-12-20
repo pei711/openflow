@@ -455,6 +455,40 @@ impl EngineState {
                 Ok(json!({ "replayed": replayed, "diff": diff }))
             }
 
+            // --- 4D Evaluation Suite ---
+            "eval.run_all" => {
+                let preregistered = params
+                    .get("preregistered")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let bundle = openflow_eval::run_full_eval(&self.workspace, preregistered)
+                    .map_err(|e| internal(e.to_string()))?;
+                if let Some(out_dir) = params.get("output_dir").and_then(Value::as_str) {
+                    openflow_eval::write_artifacts(&bundle, std::path::Path::new(out_dir))
+                        .map_err(|e| internal(e.to_string()))?;
+                }
+                serde_json::to_value(bundle).map_err(|e| internal(e.to_string()))
+            }
+            "eval.run_task" => {
+                let report = openflow_eval::run_task_eval(&self.workspace)
+                    .map_err(|e| internal(e.to_string()))?;
+                serde_json::to_value(report).map_err(|e| internal(e.to_string()))
+            }
+            "eval.run_safety" => {
+                let report = openflow_eval::run_safety_eval(&self.workspace)
+                    .map_err(|e| internal(e.to_string()))?;
+                serde_json::to_value(report).map_err(|e| internal(e.to_string()))
+            }
+            "eval.run_context" => {
+                let report = openflow_eval::run_context_eval();
+                serde_json::to_value(report).map_err(|e| internal(e.to_string()))
+            }
+            "eval.run_trajectory" => {
+                let report = openflow_eval::run_trajectory_eval()
+                    .map_err(|e| internal(e.to_string()))?;
+                serde_json::to_value(report).map_err(|e| internal(e.to_string()))
+            }
+
             _ => Err((-32601, format!("method not found: {method}"))),
         }
     }

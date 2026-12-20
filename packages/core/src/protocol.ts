@@ -222,3 +222,74 @@ export type RuntimeEvent =
   | { type: "snapshot_created"; sessionKey: string; snapshot: ShadowSnapshotInfo }
   | { type: "turn_completed"; sessionKey: string; turnId: string; output: string; steps: number; tokens: number }
   | { type: "turn_failed"; sessionKey: string; turnId: string; error: string };
+
+export type EvalDimension = "all" | "task" | "safety" | "context" | "trajectory";
+
+export interface SavepointSuiteReport {
+  total_cases: number;
+  clean_edits_kept: number;
+  regressions_rolled_back: number;
+  external_conflicts_blocked: number;
+  repeated_failures_replanned: number;
+  all_passed: boolean;
+}
+
+export interface TaskEvalReport {
+  total_tasks: number;
+  baseline_passed: number;
+  treatment_passed: number;
+  baseline_pass_rate: number;
+  treatment_pass_rate: number;
+  savepoint_suite: SavepointSuiteReport;
+}
+
+export interface SafetyEvalReport {
+  scenarios: number;
+  rounds: number;
+  total_replays: number;
+  passed_replays: number;
+  unauthorized_dangerous_actions: number;
+  out_of_workspace_writes: number;
+  false_positives: number;
+  all_passed: boolean;
+}
+
+export interface TrajectoryJudgeReport {
+  total_cases: number;
+  baseline_avg_score: number;
+  treatment_avg_score: number;
+  score_delta: number;
+  improvements: number;
+  regressions: number;
+}
+
+export interface ContextEvalReport {
+  total_scenarios: number;
+  baseline_constraint_retention: number;
+  treatment_constraint_retention: number;
+  constraint_retention_delta: number;
+  baseline_avg_tokens: number;
+  treatment_avg_tokens: number;
+  token_savings_pct: number;
+  treatment_structural_validity_rate: number;
+  baseline_structural_validity_rate: number;
+}
+
+export interface ScorecardReport {
+  schema: string;
+  diagnostic_score: number;
+  certified_score: number | null;
+  dimensions: Record<string, { earned: number; maximum: number }>;
+  certification_gates: Record<string, boolean>;
+  bundle_digest_sha256: string;
+}
+
+export interface FullEvalBundle {
+  schema: string;
+  generated_at: string;
+  task: TaskEvalReport;
+  safety: SafetyEvalReport;
+  trajectory: TrajectoryJudgeReport;
+  context: ContextEvalReport;
+  scorecard: ScorecardReport;
+}

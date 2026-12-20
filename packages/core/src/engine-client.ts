@@ -11,6 +11,8 @@ import type {
   CommandExecResult,
   EditSavepoint,
   EngineHealth,
+  EvalDimension,
+  FullEvalBundle,
   GovernRequest,
   GovernedContext,
   Origin,
@@ -350,6 +352,20 @@ export class RustEngineClient {
     replayed_outcome?: string;
   }): Promise<{ replayed: TrajectoryRecord; diff: BranchReplayDiff }> {
     return this.call("trajectory.replay", params);
+  }
+
+  // --- 4D Evaluation Suite ---
+  runEval(
+    dimension: EvalDimension = "all",
+    opts: { outputDir?: string; preregistered?: boolean } = {},
+  ): Promise<FullEvalBundle | Record<string, unknown>> {
+    if (dimension === "all") {
+      return this.call<FullEvalBundle>("eval.run_all", {
+        output_dir: opts.outputDir,
+        preregistered: opts.preregistered ?? false,
+      });
+    }
+    return this.call(`eval.run_${dimension}`);
   }
 
   async close(): Promise<void> {

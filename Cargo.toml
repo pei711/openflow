@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/openflow-core",
     "crates/openflow-engine",
+    "crates/openflow-eval",
 ]
 
 [workspace.package]
