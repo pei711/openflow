@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { RustEngineClient } from "./engine-client.js";
 import type { ToolCall } from "./protocol.js";
@@ -126,10 +126,13 @@ export function createBuiltinToolRegistry(): ToolRegistry {
       const target = String(args.target ?? "");
       const replacement = String(args.replacement ?? "");
       const content = await readFile(full, "utf8");
-      if (!content.includes(target)) {
+      const idx = content.indexOf(target);
+      if (idx === -1) {
         return { ok: false, output: "", error: `Target snippet not found in ${rel}` };
       }
-      await writeFile(full, content.replace(target, replacement), "utf8");
+      // Literal slice avoids JS String.replace special expansion of $', $&, $$, $`, $1.
+      const updated = content.slice(0, idx) + replacement + content.slice(idx + target.length);
+      await writeFile(full, updated, "utf8");
       return { ok: true, output: `Edited ${rel}`, trackedFiles: [rel] };
     },
   });
@@ -155,7 +158,7 @@ export function createBuiltinToolRegistry(): ToolRegistry {
 
   reg.register({
     name: "search_files",
-    description: "Search for a substring across workspace text files (skips heavy build dirs).",
+    description: "Search for a substring across workspace text files using native Rust SIMD search.",
     effect: "read",
     parameters: {
       type: "object",
@@ -168,34 +171,8 @@ export function createBuiltinToolRegistry(): ToolRegistry {
     async execute(args, ctx) {
       const query = String(args.query ?? "");
       if (!query) return { ok: false, output: "", error: "query must be non-empty" };
-      const { full } = resolveWorkspacePath(ctx.workspace, String(args.dir ?? "."));
-      const matches: string[] = [];
-
-      const walk = async (cur: string): Promise<void> => {
-        if (matches.length >= 50) return;
-        const entries = await readdir(cur, { withFileTypes: true });
-        for (const e of entries) {
-          if (matches.length >= 50) return;
-          if ([".git", ".openflow", "node_modules", "target", "dist"].includes(e.name)) continue;
-          const next = path.join(cur, e.name);
-          if (e.isDirectory()) {
-            await walk(next);
-          } else {
-            const info = await stat(next);
-            if (info.size > 512_000) continue;
-            try {
-              const text = await readFile(next, "utf8");
-              if (text.includes(query)) {
-                matches.push(path.relative(ctx.workspace, next).replace(/\\/g, "/"));
-              }
-            } catch {
-              // ignore unreadable binary files
-            }
-          }
-        }
-      };
-
-      await walk(full);
+      const dir = String(args.dir ?? ".");
+      const matches = await ctx.engine.searchFiles(query, dir, 50);
       return { ok: true, output: matches.length ? matches.join("\n") : "(no matches)" };
     },
   });
@@ -262,16 +239,28 @@ export interface ExecutedToolCall {
   cached: boolean;
 }
 
+export interface ToolExecutorOptions {
+  /** Whether to persist idempotency checkpoints for side-effect-free read tools (default: false). */
+  checkpointReads?: boolean;
+}
+
 /**
  * Dispatches read-only tool calls concurrently (`Promise.all`) while running
  * mutating tool calls strictly serially with approval gating, idempotency
- * caching via Rust `checkpoint.*`, and workspace boundary enforcement.
+ * caching via Rust `checkpoint.*` (WAL-backed, writes only by default), and
+ * workspace boundary enforcement.
  */
 export class ToolExecutor {
+  private readonly checkpointReads: boolean;
+  private readonly writeCache = new Map<string, ToolResult>();
+
   constructor(
     private readonly registry: ToolRegistry,
     private readonly approvalCallback?: ApprovalCallback,
-  ) {}
+    opts?: ToolExecutorOptions,
+  ) {
+    this.checkpointReads = opts?.checkpointReads ?? false;
+  }
 
   async executeBatch(
     calls: ToolCall[],
@@ -327,14 +316,23 @@ export class ToolExecutor {
       };
     }
 
-    const idempotencyKey = makeIdempotencyKey(ctx.sessionKey, ctx.turnId, ctx.stepIndex, call);
-    const cached = await ctx.engine.getCachedStep(ctx.sessionKey, idempotencyKey);
-    if (cached.hit) {
-      return {
-        call,
-        cached: true,
-        result: cached.result as ToolResult,
-      };
+    const shouldCheckpoint = def.effect === "write" || this.checkpointReads;
+    const idempotencyKey = shouldCheckpoint
+      ? makeIdempotencyKey(ctx.sessionKey, ctx.turnId, ctx.stepIndex, call)
+      : "";
+
+    if (shouldCheckpoint) {
+      const localKey = `${ctx.sessionKey}\0${idempotencyKey}`;
+      const localHit = this.writeCache.get(localKey);
+      if (localHit) {
+        return { call, cached: true, result: localHit };
+      }
+      const cached = await ctx.engine.getCachedStep(ctx.sessionKey, idempotencyKey);
+      if (cached.hit) {
+        const res = cached.result as ToolResult;
+        this.writeCache.set(localKey, res);
+        return { call, cached: true, result: res };
+      }
     }
 
     if (def.requiresApproval && this.approvalCallback) {
@@ -359,14 +357,18 @@ export class ToolExecutor {
       };
     }
 
-    await ctx.engine.recordStep({
-      session_key: ctx.sessionKey,
-      step_index: ctx.stepIndex,
-      idempotency_key: idempotencyKey,
-      tool_name: call.name,
-      tool_result: result,
-      tracked_files: result.trackedFiles ?? [],
-    });
+    if (shouldCheckpoint) {
+      const localKey = `${ctx.sessionKey}\0${idempotencyKey}`;
+      this.writeCache.set(localKey, result);
+      await ctx.engine.recordStep({
+        session_key: ctx.sessionKey,
+        step_index: ctx.stepIndex,
+        idempotency_key: idempotencyKey,
+        tool_name: call.name,
+        tool_result: result,
+        tracked_files: result.trackedFiles ?? [],
+      });
+    }
 
     return { call, cached: false, result };
   }

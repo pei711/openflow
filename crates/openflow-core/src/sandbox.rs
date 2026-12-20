@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::{
+    atomic::{AtomicU8, Ordering},
+    OnceLock,
+};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::process::Command;
@@ -204,10 +207,13 @@ impl CommandPolicy {
     }
 }
 
+/// Lock-free sandbox executor: `mode` is stored in an `AtomicU8`, so concurrent
+/// `shell_exec` calls run truly in parallel without holding a mutex across
+/// child process lifetimes.
 pub struct SandboxExecutor {
     workspace: PathBuf,
     config: SandboxConfig,
-    mode: ShellMode,
+    mode: AtomicU8,
 }
 
 impl SandboxExecutor {
@@ -216,16 +222,23 @@ impl SandboxExecutor {
         Ok(Self {
             workspace: workspace.into(),
             config,
-            mode: ShellMode::Normal,
+            mode: AtomicU8::new(0),
         })
     }
 
     pub fn mode(&self) -> ShellMode {
-        self.mode
+        match self.mode.load(Ordering::Acquire) {
+            1 => ShellMode::Install,
+            _ => ShellMode::Normal,
+        }
     }
 
-    pub fn set_mode(&mut self, mode: ShellMode) {
-        self.mode = mode;
+    pub fn set_mode(&self, mode: ShellMode) {
+        let v = match mode {
+            ShellMode::Normal => 0,
+            ShellMode::Install => 1,
+        };
+        self.mode.store(v, Ordering::Release);
     }
 
     pub fn config(&self) -> &SandboxConfig {
@@ -234,7 +247,8 @@ impl SandboxExecutor {
 
     /// Execute a command inside the workspace with policy gating and hard timeout.
     pub async fn execute(&self, command: &str, timeout_secs: Option<u64>) -> io::Result<CommandExecResult> {
-        let check = CommandPolicy::check(command, self.mode);
+        let mode = self.mode();
+        let check = CommandPolicy::check(command, mode);
         if !check.allowed {
             return Ok(CommandExecResult {
                 exit_code: 126,
@@ -242,7 +256,7 @@ impl SandboxExecutor {
                 stderr: check.reason,
                 timed_out: false,
                 blocked: true,
-                mode: self.mode,
+                mode,
             });
         }
 
@@ -286,7 +300,7 @@ impl SandboxExecutor {
                 stderr: String::from_utf8_lossy(&output.stderr).to_string(),
                 timed_out: false,
                 blocked: false,
-                mode: self.mode,
+                mode,
             }),
             Ok(Err(e)) => Err(e),
             Err(_) => Ok(CommandExecResult {
@@ -295,7 +309,7 @@ impl SandboxExecutor {
                 stderr: format!("command timed out after {}s", limit.as_secs()),
                 timed_out: true,
                 blocked: false,
-                mode: self.mode,
+                mode,
             }),
         }
     }

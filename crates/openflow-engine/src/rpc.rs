@@ -4,7 +4,9 @@
 
 use openflow_core::{
     context::{GovernRequest, HistoryTrimmer},
+    fs_tools,
     memory::{summarize_turn_extractive, DEFAULT_FINAL_LIMIT},
+    path_util::sha256_text,
     sandbox::{CommandPolicy, SandboxConfig, SandboxExecutor, ShellMode},
     savepoint::EditSavepointManager,
     scheduler::{BusyPolicy, Origin, Scheduler, TurnRequest},
@@ -14,11 +16,13 @@ use openflow_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
+use tokio::task::JoinSet;
 
 #[derive(Debug, Deserialize)]
 struct RpcRequest {
@@ -78,7 +82,7 @@ pub struct EngineState {
     pub shadow_git: ShadowGitCheckpoint,
     pub savepoints: Mutex<EditSavepointManager>,
     pub worktrees: WorktreeManager,
-    pub sandbox: Mutex<SandboxExecutor>,
+    pub sandbox: SandboxExecutor,
 }
 
 impl EngineState {
@@ -90,7 +94,7 @@ impl EngineState {
         let shadow_git = ShadowGitCheckpoint::new(&workspace, state_dir.join("shadow-git"));
         let savepoints = Mutex::new(EditSavepointManager::new(&workspace, 2));
         let worktrees = WorktreeManager::new(&workspace);
-        let sandbox = Mutex::new(SandboxExecutor::new(&workspace, SandboxConfig::default())?);
+        let sandbox = SandboxExecutor::new(&workspace, SandboxConfig::default())?;
 
         let scheduler = Arc::new(Scheduler::new(
             user_pool,
@@ -118,7 +122,7 @@ impl EngineState {
         match method {
             "engine.health" => {
                 let status = self.scheduler.status();
-                let sandbox_mode = self.sandbox.lock().await.mode();
+                let sandbox_mode = self.sandbox.mode();
                 Ok(json!({
                     "ok": true,
                     "version": env!("CARGO_PKG_VERSION"),
@@ -311,6 +315,16 @@ impl EngineState {
                     .map_err(|e| internal(e.to_string()))?;
                 Ok(json!({ "hit": cached.is_some(), "result": cached }))
             }
+            "checkpoint.track_files" => {
+                let session_key = req_str(&params, "session_key").map_err(invalid)?;
+                let tracked_files: Vec<String> =
+                    opt_deserialize(&params, "tracked_files")?.unwrap_or_default();
+                let updated = self
+                    .checkpoints
+                    .track_files(&session_key, &tracked_files)
+                    .map_err(|e| internal(e.to_string()))?;
+                Ok(json!({ "updated": updated }))
+            }
             "checkpoint.verify_resume" => {
                 let session_key = req_str(&params, "session_key").map_err(invalid)?;
                 let res = self
@@ -393,7 +407,7 @@ impl EngineState {
             }
             "sandbox.check_command" => {
                 let command = req_str(&params, "command").map_err(invalid)?;
-                let current_mode = self.sandbox.lock().await.mode();
+                let current_mode = self.sandbox.mode();
                 let mode: ShellMode = opt_deserialize(&params, "mode")?.unwrap_or(current_mode);
                 let res = CommandPolicy::check(&command, mode);
                 serde_json::to_value(res).map_err(|e| internal(e.to_string()))
@@ -401,7 +415,7 @@ impl EngineState {
             "sandbox.set_mode" => {
                 let mode: ShellMode = opt_deserialize(&params, "mode")?
                     .ok_or_else(|| invalid("missing 'mode' (normal|install)".into()))?;
-                self.sandbox.lock().await.set_mode(mode);
+                self.sandbox.set_mode(mode);
                 Ok(json!({ "mode": mode }))
             }
             "sandbox.exec" => {
@@ -409,12 +423,213 @@ impl EngineState {
                 let timeout_secs = params.get("timeout_secs").and_then(Value::as_u64);
                 let res = self
                     .sandbox
-                    .lock()
-                    .await
                     .execute(&command, timeout_secs)
                     .await
                     .map_err(|e| internal(e.to_string()))?;
                 serde_json::to_value(res).map_err(|e| internal(e.to_string()))
+            }
+
+            // --- Native Rust filesystem tools (zero V8 heap overhead) ---
+            "tools.search_files" => {
+                let query = req_str(&params, "query").map_err(invalid)?;
+                let dir = params
+                    .get("dir")
+                    .and_then(Value::as_str)
+                    .unwrap_or(".")
+                    .to_string();
+                let max_matches = params
+                    .get("max_matches")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                let ws = self.workspace.clone();
+                let matches = tokio::task::spawn_blocking(move || {
+                    fs_tools::search_files(&ws, &dir, &query, max_matches)
+                })
+                .await
+                .map_err(|e| internal(e.to_string()))?
+                .map_err(|e| internal(e.to_string()))?;
+                Ok(json!({ "matches": matches }))
+            }
+            "tools.read_file" => {
+                let target = req_str(&params, "path").map_err(invalid)?;
+                let ws = self.workspace.clone();
+                let (rel, content) =
+                    tokio::task::spawn_blocking(move || fs_tools::read_file(&ws, &target))
+                        .await
+                        .map_err(|e| internal(e.to_string()))?
+                        .map_err(|e| internal(e.to_string()))?;
+                Ok(json!({ "path": rel, "content": content }))
+            }
+            "tools.write_file" => {
+                let target = req_str(&params, "path").map_err(invalid)?;
+                let content = req_str(&params, "content").map_err(invalid)?;
+                let ws = self.workspace.clone();
+                let rel = tokio::task::spawn_blocking(move || {
+                    fs_tools::write_file(&ws, &target, &content)
+                })
+                .await
+                .map_err(|e| internal(e.to_string()))?
+                .map_err(|e| internal(e.to_string()))?;
+                Ok(json!({ "path": rel }))
+            }
+            "tools.edit_file" => {
+                let target_path = req_str(&params, "path").map_err(invalid)?;
+                let target = req_str(&params, "target").map_err(invalid)?;
+                let replacement = req_str(&params, "replacement").map_err(invalid)?;
+                let ws = self.workspace.clone();
+                let rel = tokio::task::spawn_blocking(move || {
+                    fs_tools::edit_file(&ws, &target_path, &target, &replacement)
+                })
+                .await
+                .map_err(|e| internal(e.to_string()))?
+                .map_err(|e| internal(e.to_string()))?;
+                Ok(json!({ "path": rel }))
+            }
+            "tools.list_files" => {
+                let dir = params
+                    .get("dir")
+                    .and_then(Value::as_str)
+                    .unwrap_or(".")
+                    .to_string();
+                let ws = self.workspace.clone();
+                let (rel, entries) =
+                    tokio::task::spawn_blocking(move || fs_tools::list_files(&ws, &dir))
+                        .await
+                        .map_err(|e| internal(e.to_string()))?
+                        .map_err(|e| internal(e.to_string()))?;
+                Ok(json!({ "dir": rel, "entries": entries }))
+            }
+            "tools.exec_batch" => {
+                let session_key = params
+                    .get("session_key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default")
+                    .to_string();
+                let turn_id = params
+                    .get("turn_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("turn")
+                    .to_string();
+                let step_index = params
+                    .get("step_index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                let calls: Vec<BatchToolCall> = opt_deserialize(&params, "calls")?
+                    .unwrap_or_default();
+
+                let mut read_calls = Vec::new();
+                let mut write_calls = Vec::new();
+                for call in &calls {
+                    if matches!(
+                        call.name.as_str(),
+                        "read_file" | "list_files" | "search_files" | "git_status" | "git_diff"
+                    ) {
+                        read_calls.push(call.clone());
+                    } else {
+                        write_calls.push(call.clone());
+                    }
+                }
+
+                let mut results_map: HashMap<String, Value> = HashMap::new();
+
+                // Read-only calls run concurrently inside Rust (zero V8 heap overhead).
+                if !read_calls.is_empty() {
+                    let mut set = JoinSet::new();
+                    for call in read_calls {
+                        let ws = self.workspace.clone();
+                        let sb_cmd_ws = ws.clone();
+                        let call_id = call.id.clone();
+                        let name = call.name.clone();
+                        let args = call.arguments.clone();
+                        if matches!(name.as_str(), "git_status" | "git_diff") {
+                            let cmd = if name == "git_status" { "git status -sb" } else { "git diff --stat" };
+                            let sandbox_cfg = self.sandbox.config().clone();
+                            let mode = self.sandbox.mode();
+                            set.spawn(async move {
+                                let res = match SandboxExecutor::new(sb_cmd_ws, sandbox_cfg) {
+                                    Ok(exec) => {
+                                        exec.set_mode(mode);
+                                        exec.execute(cmd, None).await
+                                    }
+                                    Err(e) => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string())),
+                                };
+                                let val = match res {
+                                    Ok(r) => json!({ "id": call_id, "name": name, "ok": r.exit_code == 0, "cached": false, "output": if r.stdout.is_empty() { r.stderr } else { r.stdout } }),
+                                    Err(e) => json!({ "id": call_id, "name": name, "ok": false, "cached": false, "error": e.to_string() }),
+                                };
+                                (call_id, val)
+                            });
+                        } else {
+                            set.spawn(async move {
+                                let val = tokio::task::spawn_blocking(move || exec_native_fs_call(&ws, &call_id, &name, &args))
+                                    .await
+                                    .unwrap_or_else(|e| json!({ "id": "", "ok": false, "cached": false, "error": e.to_string() }));
+                                let id = val["id"].as_str().unwrap_or("").to_string();
+                                (id, val)
+                            });
+                        }
+                    }
+                    while let Some(joined) = set.join_next().await {
+                        if let Ok((id, val)) = joined {
+                            results_map.insert(id, val);
+                        }
+                    }
+                }
+
+                // Mutating calls execute serially with O(1) WAL idempotency cache.
+                for call in write_calls {
+                    let idemp_key = sha256_text(&format!(
+                        "{session_key}\0{turn_id}\0{step_index}\0{}\0{}\0{}",
+                        call.id, call.name, call.arguments
+                    ))[..24]
+                        .to_string();
+                    if let Ok(Some(cached)) = self.checkpoints.get_cached_result(&session_key, &idemp_key) {
+                        results_map.insert(
+                            call.id.clone(),
+                            json!({ "id": call.id, "name": call.name, "ok": cached["ok"], "cached": true, "output": cached["output"], "error": cached["error"] }),
+                        );
+                        continue;
+                    }
+                    let (val, tracked) = if call.name == "shell_exec" {
+                        let cmd = call.arguments.get("command").and_then(Value::as_str).unwrap_or("");
+                        let timeout = call.arguments.get("timeout_secs").and_then(Value::as_u64);
+                        let res = self.sandbox.execute(cmd, timeout).await;
+                        let out = match res {
+                            Ok(r) if r.blocked => json!({ "id": call.id, "name": call.name, "ok": false, "cached": false, "output": "", "error": format!("Sandbox blocked: {}", r.stderr) }),
+                            Ok(r) => json!({ "id": call.id, "name": call.name, "ok": r.exit_code == 0, "cached": false, "output": if r.stderr.is_empty() { r.stdout } else { format!("{}\n{}", r.stdout.trim(), r.stderr.trim()) } }),
+                            Err(e) => json!({ "id": call.id, "name": call.name, "ok": false, "cached": false, "output": "", "error": e.to_string() }),
+                        };
+                        (out, Vec::new())
+                    } else {
+                        let ws = self.workspace.clone();
+                        let cid = call.id.clone();
+                        let name = call.name.clone();
+                        let args = call.arguments.clone();
+                        let v = tokio::task::spawn_blocking(move || exec_native_fs_call(&ws, &cid, &name, &args))
+                            .await
+                            .unwrap_or_else(|e| json!({ "id": call.id, "name": call.name, "ok": false, "cached": false, "error": e.to_string() }));
+                        let tf = v.get("tracked_files")
+                            .and_then(Value::as_array)
+                            .map(|arr| arr.iter().filter_map(Value::as_str).map(String::from).collect())
+                            .unwrap_or_default();
+                        (v, tf)
+                    };
+                    let _ = self.checkpoints.record_step(
+                        &session_key,
+                        step_index,
+                        &idemp_key,
+                        &call.name,
+                        val.clone(),
+                        &tracked,
+                    );
+                    results_map.insert(call.id.clone(), val);
+                }
+
+                let ordered: Vec<Value> = calls
+                    .iter()
+                    .filter_map(|c| results_map.remove(&c.id))
+                    .collect();
+                Ok(json!({ "results": ordered }))
             }
 
             // --- Trajectory recording & offline branch replay ---
@@ -514,10 +729,66 @@ fn opt_deserialize<T: for<'de> Deserialize<'de>>(
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct BatchToolCall {
+    id: String,
+    name: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
+fn exec_native_fs_call(ws: &std::path::Path, call_id: &str, name: &str, args: &Value) -> Value {
+    match name {
+        "read_file" => {
+            let p = args.get("path").and_then(Value::as_str).unwrap_or("");
+            match fs_tools::read_file(ws, p) {
+                Ok((rel, content)) => json!({ "id": call_id, "name": name, "ok": true, "cached": false, "output": content, "tracked_files": [rel] }),
+                Err(e) => json!({ "id": call_id, "name": name, "ok": false, "cached": false, "output": "", "error": e.to_string() }),
+            }
+        }
+        "write_file" => {
+            let p = args.get("path").and_then(Value::as_str).unwrap_or("");
+            let content = args.get("content").and_then(Value::as_str).unwrap_or("");
+            match fs_tools::write_file(ws, p, content) {
+                Ok(rel) => json!({ "id": call_id, "name": name, "ok": true, "cached": false, "output": format!("Wrote {rel}"), "tracked_files": [rel] }),
+                Err(e) => json!({ "id": call_id, "name": name, "ok": false, "cached": false, "output": "", "error": e.to_string() }),
+            }
+        }
+        "edit_file" => {
+            let p = args.get("path").and_then(Value::as_str).unwrap_or("");
+            let target = args.get("target").and_then(Value::as_str).unwrap_or("");
+            let replacement = args.get("replacement").and_then(Value::as_str).unwrap_or("");
+            match fs_tools::edit_file(ws, p, target, replacement) {
+                Ok(rel) => json!({ "id": call_id, "name": name, "ok": true, "cached": false, "output": format!("Edited {rel}"), "tracked_files": [rel] }),
+                Err(e) => json!({ "id": call_id, "name": name, "ok": false, "cached": false, "output": "", "error": e.to_string() }),
+            }
+        }
+        "list_files" => {
+            let dir = args.get("dir").and_then(Value::as_str).unwrap_or(".");
+            match fs_tools::list_files(ws, dir) {
+                Ok((rel, entries)) => json!({ "id": call_id, "name": name, "ok": true, "cached": false, "output": format!("Directory {rel}:\n{}", entries.join("\n")) }),
+                Err(e) => json!({ "id": call_id, "name": name, "ok": false, "cached": false, "output": "", "error": e.to_string() }),
+            }
+        }
+        "search_files" => {
+            let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+            let dir = args.get("dir").and_then(Value::as_str).unwrap_or(".");
+            let max_matches = args.get("max_matches").and_then(Value::as_u64).map(|n| n as usize);
+            match fs_tools::search_files(ws, dir, query, max_matches) {
+                Ok(matches) => json!({ "id": call_id, "name": name, "ok": true, "cached": false, "output": if matches.is_empty() { "(no matches)".into() } else { matches.join("\n") } }),
+                Err(e) => json!({ "id": call_id, "name": name, "ok": false, "cached": false, "output": "", "error": e.to_string() }),
+            }
+        }
+        _ => json!({ "id": call_id, "name": name, "ok": false, "cached": false, "output": "", "error": format!("Unknown tool: {name}") }),
+    }
+}
+
 pub async fn run_stdio_server(state: Arc<EngineState>) -> anyhow::Result<()> {
     let stdin = BufReader::new(tokio::io::stdin());
     let mut lines = stdin.lines();
     let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
+    let concurrency = Arc::new(Semaphore::new(128));
+    let mut inflight = JoinSet::new();
 
     while let Some(line) = lines.next_line().await? {
         let trimmed = line.trim();
@@ -525,24 +796,34 @@ pub async fn run_stdio_server(state: Arc<EngineState>) -> anyhow::Result<()> {
             continue;
         }
         let parsed: Result<RpcRequest, _> = serde_json::from_str(trimmed);
-        let resp = match parsed {
-            Ok(req) => {
-                let _ = req.jsonrpc;
-                let id = req.id.unwrap_or(Value::Null);
-                match state.dispatch(&req.method, req.params).await {
-                    Ok(result) => RpcResponse::ok(id, result),
-                    Err((code, msg)) => RpcResponse::err(id, code, msg),
+        let state_c = Arc::clone(&state);
+        let stdout_c = Arc::clone(&stdout);
+        let permit = Arc::clone(&concurrency).acquire_owned().await?;
+
+        inflight.spawn(async move {
+            let _permit = permit;
+            let resp = match parsed {
+                Ok(req) => {
+                    let _ = req.jsonrpc;
+                    let id = req.id.unwrap_or(Value::Null);
+                    match state_c.dispatch(&req.method, req.params).await {
+                        Ok(result) => RpcResponse::ok(id, result),
+                        Err((code, msg)) => RpcResponse::err(id, code, msg),
+                    }
                 }
+                Err(e) => RpcResponse::err(Value::Null, -32700, format!("parse error: {e}")),
+            };
+            if let Ok(encoded) = serde_json::to_string(&resp) {
+                let mut out = stdout_c.lock().await;
+                let _ = out.write_all(encoded.as_bytes()).await;
+                let _ = out.write_all(b"\n").await;
+                let _ = out.flush().await;
             }
-            Err(e) => RpcResponse::err(Value::Null, -32700, format!("parse error: {e}")),
-        };
-        let encoded = serde_json::to_string(&resp)?;
-        let mut out = stdout.lock().await;
-        out.write_all(encoded.as_bytes()).await?;
-        out.write_all(b"\n").await?;
-        out.flush().await?;
+        });
     }
 
+    // Drain in-flight requests cleanly before shutting down scheduler.
+    while inflight.join_next().await.is_some() {}
     let _ = state.scheduler.shutdown(Duration::from_millis(500)).await;
     Ok(())
 }

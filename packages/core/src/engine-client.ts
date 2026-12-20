@@ -279,6 +279,15 @@ export class RustEngineClient {
     });
   }
 
+  async trackFiles(sessionKey: string, trackedFiles: string[]): Promise<number> {
+    if (trackedFiles.length === 0) return 0;
+    const res = await this.call<{ updated: number }>("checkpoint.track_files", {
+      session_key: sessionKey,
+      tracked_files: trackedFiles,
+    });
+    return res.updated;
+  }
+
   verifyResume(sessionKey: string): Promise<ResumeVerificationResult> {
     return this.call("checkpoint.verify_resume", { session_key: sessionKey });
   }
@@ -334,6 +343,37 @@ export class RustEngineClient {
 
   execSandboxed(command: string, timeoutSecs?: number): Promise<CommandExecResult> {
     return this.call("sandbox.exec", { command, timeout_secs: timeoutSecs });
+  }
+
+  // --- Native Rust filesystem tools (SIMD search, literal edit, batch exec) ---
+  async searchFiles(query: string, dir = ".", maxMatches = 50): Promise<string[]> {
+    const res = await this.call<{ matches: string[] }>("tools.search_files", {
+      query,
+      dir,
+      max_matches: maxMatches,
+    });
+    return res.matches;
+  }
+
+  async editFileNative(filePath: string, target: string, replacement: string): Promise<string> {
+    const res = await this.call<{ path: string }>("tools.edit_file", {
+      path: filePath,
+      target,
+      replacement,
+    });
+    return res.path;
+  }
+
+  async execToolBatch(params: {
+    session_key: string;
+    turn_id: string;
+    step_index: number;
+    calls: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
+  }): Promise<Array<{ id: string; name: string; ok: boolean; cached: boolean; output: string; error?: string }>> {
+    const res = await this.call<{
+      results: Array<{ id: string; name: string; ok: boolean; cached: boolean; output: string; error?: string }>;
+    }>("tools.exec_batch", params);
+    return res.results;
   }
 
   // --- Trajectory & offline branch replay ---

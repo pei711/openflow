@@ -1,5 +1,6 @@
 pub mod checkpoint;
 pub mod context;
+pub mod fs_tools;
 pub mod memory;
 pub mod path_util;
 pub mod sandbox;

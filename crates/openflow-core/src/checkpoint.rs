@@ -2,18 +2,18 @@
 //! plus out-of-band shadow-git snapshots that never touch the user's `.git`.
 
 use crate::path_util::{
-    atomic_write_bytes, canonicalize_clean, normalize_rel, resolve_contained, sha256_bytes,
-    sha256_text,
+    canonicalize_clean, normalize_rel, resolve_contained, sha256_bytes, sha256_text,
 };
 use chrono::Utc;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::io;
+use std::fs::OpenOptions;
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 const MISSING_FILE_SENTINEL: &str = "__MISSING__";
 
@@ -121,11 +121,26 @@ impl SessionCheckpointState {
     }
 }
 
-/// Persists step-level idempotent tool results and verifies workspace file
-/// hashes on resume to catch external drift.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum CheckpointWalEntry {
+    Step {
+        record: StepCheckpointRecord,
+        #[serde(default)]
+        delta_hashes: BTreeMap<String, String>,
+    },
+    TrackFiles {
+        file_hashes: BTreeMap<String, String>,
+    },
+}
+
+/// Persists step-level idempotent tool results via an in-memory cache backed by
+/// an append-only per-session JSONL WAL (O(1) reads & O(1) appends instead of
+/// O(N²) full-file JSON rewrites). Also reads legacy `.json` checkpoint files.
 pub struct IdempotentCheckpointStore {
     workspace: PathBuf,
     store_dir: PathBuf,
+    cache: RwLock<HashMap<String, SessionCheckpointState>>,
 }
 
 impl IdempotentCheckpointStore {
@@ -133,30 +148,91 @@ impl IdempotentCheckpointStore {
         Self {
             workspace: workspace.into(),
             store_dir: store_dir.into(),
+            cache: RwLock::new(HashMap::new()),
         }
     }
 
-    fn session_path(&self, session_key: &str) -> PathBuf {
+    fn legacy_session_path(&self, session_key: &str) -> PathBuf {
         self.store_dir.join(safe_session_filename(session_key))
     }
 
-    fn load_state(&self, session_key: &str) -> io::Result<SessionCheckpointState> {
-        let path = self.session_path(session_key);
-        if !path.exists() {
-            return Ok(SessionCheckpointState::empty(session_key));
+    fn wal_session_path(&self, session_key: &str) -> PathBuf {
+        let base = safe_session_filename(session_key);
+        let stem = base.strip_suffix(".json").unwrap_or(&base);
+        self.store_dir.join(format!("{stem}.jsonl"))
+    }
+
+    fn load_from_disk(&self, session_key: &str) -> io::Result<SessionCheckpointState> {
+        let wal_path = self.wal_session_path(session_key);
+        if wal_path.exists() {
+            let mut state = SessionCheckpointState::empty(session_key);
+            let file = std::fs::File::open(&wal_path)?;
+            let reader = BufReader::new(file);
+            for line in reader.lines() {
+                let line = line?;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(entry) = serde_json::from_str::<CheckpointWalEntry>(trimmed) {
+                    match entry {
+                        CheckpointWalEntry::Step {
+                            record,
+                            delta_hashes,
+                        } => {
+                            state.last_step_index = state.last_step_index.max(record.step_index as isize);
+                            for (k, v) in delta_hashes {
+                                state.file_hashes.insert(k, v);
+                            }
+                            state.steps.insert(record.idempotency_key.clone(), record);
+                        }
+                        CheckpointWalEntry::TrackFiles { file_hashes } => {
+                            for (k, v) in file_hashes {
+                                state.file_hashes.insert(k, v);
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(state);
         }
-        let raw = std::fs::read_to_string(&path)?;
-        serde_json::from_str(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+
+        // Backward-compatibility: load legacy full-snapshot `.json` if present.
+        let legacy_path = self.legacy_session_path(session_key);
+        if legacy_path.exists() {
+            let raw = std::fs::read_to_string(&legacy_path)?;
+            return serde_json::from_str(&raw)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+        }
+        Ok(SessionCheckpointState::empty(session_key))
     }
 
-    fn save_state(&self, session_key: &str, state: &SessionCheckpointState) -> io::Result<()> {
-        let payload = serde_json::to_vec_pretty(state)
+    fn ensure_loaded(&self, session_key: &str) -> io::Result<()> {
+        {
+            let guard = self.cache.read().unwrap();
+            if guard.contains_key(session_key) {
+                return Ok(());
+            }
+        }
+        let loaded = self.load_from_disk(session_key)?;
+        let mut guard = self.cache.write().unwrap();
+        guard.entry(session_key.to_string()).or_insert(loaded);
+        Ok(())
+    }
+
+    fn append_wal(&self, session_key: &str, entry: &CheckpointWalEntry) -> io::Result<()> {
+        std::fs::create_dir_all(&self.store_dir)?;
+        let path = self.wal_session_path(session_key);
+        let mut line = serde_json::to_vec(entry)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        atomic_write_bytes(&self.session_path(session_key), &payload)
+        line.push(b'\n');
+        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+        file.write_all(&line)?;
+        Ok(())
     }
 
-    /// Record a completed tool call idempotently. Duplicate `idempotency_key`
-    /// returns the original persisted record unchanged.
+    /// Record a completed tool call idempotently with O(1) cache check and
+    /// O(1) single-line WAL append.
     pub fn record_step(
         &self,
         session_key: &str,
@@ -172,70 +248,153 @@ impl IdempotentCheckpointStore {
                 "idempotency_key must be non-empty",
             ));
         }
-        let mut state = self.load_state(session_key)?;
-        if let Some(existing) = state.steps.get(idempotency_key) {
-            return Ok(existing.clone());
+        self.ensure_loaded(session_key)?;
+
+        // Fast path: key already recorded in memory.
+        {
+            let guard = self.cache.read().unwrap();
+            if let Some(existing) = guard
+                .get(session_key)
+                .and_then(|s| s.steps.get(idempotency_key))
+            {
+                return Ok(existing.clone());
+            }
         }
 
-        let mut file_hashes = state.file_hashes.clone();
+        // Compute SHA-256 only for files explicitly touched by this step.
+        let mut delta_hashes = BTreeMap::new();
         for item in tracked_files {
             let rel = normalize_rel(Path::new(item), &self.workspace)?;
             let digest = compute_file_sha256(&self.workspace, &rel)?;
-            file_hashes.insert(rel, digest);
+            delta_hashes.insert(rel, digest);
         }
 
-        let record = StepCheckpointRecord {
-            session_key: session_key.to_string(),
-            step_index,
-            idempotency_key: idempotency_key.to_string(),
-            tool_name: tool_name.to_string(),
-            tool_result,
-            file_hashes: file_hashes.clone(),
-            created_at: Utc::now().to_rfc3339(),
+        let record = {
+            let mut guard = self.cache.write().unwrap();
+            let state = guard
+                .entry(session_key.to_string())
+                .or_insert_with(|| SessionCheckpointState::empty(session_key));
+            if let Some(existing) = state.steps.get(idempotency_key) {
+                return Ok(existing.clone());
+            }
+            for (k, v) in &delta_hashes {
+                state.file_hashes.insert(k.clone(), v.clone());
+            }
+            let rec = StepCheckpointRecord {
+                session_key: session_key.to_string(),
+                step_index,
+                idempotency_key: idempotency_key.to_string(),
+                tool_name: tool_name.to_string(),
+                tool_result,
+                // Store only this step's touched-file hashes in WAL to keep entries O(1).
+                file_hashes: delta_hashes.clone(),
+                created_at: Utc::now().to_rfc3339(),
+            };
+            state.steps.insert(idempotency_key.to_string(), rec.clone());
+            state.last_step_index = state.last_step_index.max(step_index as isize);
+            rec
         };
 
-        state.steps.insert(idempotency_key.to_string(), record.clone());
-        state.file_hashes = file_hashes;
-        state.last_step_index = state.last_step_index.max(step_index as isize);
-        self.save_state(session_key, &state)?;
+        self.append_wal(
+            session_key,
+            &CheckpointWalEntry::Step {
+                record: record.clone(),
+                delta_hashes,
+            },
+        )?;
         Ok(record)
     }
 
-    pub fn get_cached_result(&self, session_key: &str, idempotency_key: &str) -> io::Result<Option<Value>> {
-        let state = self.load_state(session_key)?;
-        Ok(state.steps.get(idempotency_key).map(|r| r.tool_result.clone()))
+    /// Lightweight hash-only tracking for read files (called once per turn
+    /// instead of two heavy checkpoint RPCs per read-only tool call).
+    pub fn track_files(&self, session_key: &str, tracked_files: &[String]) -> io::Result<usize> {
+        if tracked_files.is_empty() {
+            return Ok(0);
+        }
+        self.ensure_loaded(session_key)?;
+
+        let mut updated = BTreeMap::new();
+        for item in tracked_files {
+            let rel = normalize_rel(Path::new(item), &self.workspace)?;
+            let digest = compute_file_sha256(&self.workspace, &rel)?;
+            updated.insert(rel, digest);
+        }
+
+        let changed: BTreeMap<String, String> = {
+            let mut guard = self.cache.write().unwrap();
+            let state = guard
+                .entry(session_key.to_string())
+                .or_insert_with(|| SessionCheckpointState::empty(session_key));
+            let mut diff = BTreeMap::new();
+            for (rel, digest) in updated {
+                if state.file_hashes.get(&rel) != Some(&digest) {
+                    state.file_hashes.insert(rel.clone(), digest.clone());
+                    diff.insert(rel, digest);
+                }
+            }
+            diff
+        };
+
+        let count = changed.len();
+        if count > 0 {
+            self.append_wal(
+                session_key,
+                &CheckpointWalEntry::TrackFiles {
+                    file_hashes: changed,
+                },
+            )?;
+        }
+        Ok(count)
+    }
+
+    /// O(1) pure in-memory lookup after initial session load.
+    pub fn get_cached_result(
+        &self,
+        session_key: &str,
+        idempotency_key: &str,
+    ) -> io::Result<Option<Value>> {
+        self.ensure_loaded(session_key)?;
+        let guard = self.cache.read().unwrap();
+        Ok(guard
+            .get(session_key)
+            .and_then(|s| s.steps.get(idempotency_key))
+            .map(|r| r.tool_result.clone()))
     }
 
     /// Re-hash every tracked file and compare against the checkpoint state.
     /// Returns `can_resume = false` and `drift_detected = true` if any file
     /// was modified, deleted, or created after previously being missing.
     pub fn verify_resume(&self, session_key: &str) -> io::Result<ResumeVerificationResult> {
-        let path = self.session_path(session_key);
-        if !path.exists() {
-            return Ok(ResumeVerificationResult {
-                can_resume: true,
-                drift_detected: false,
-                drifted_files: Vec::new(),
-                completed_keys: Vec::new(),
-                cached_results: BTreeMap::new(),
-                last_step_index: -1,
-            });
-        }
-        let state = self.load_state(session_key)?;
+        self.ensure_loaded(session_key)?;
+        let (expected_hashes, completed_keys, cached_results, last_step_index) = {
+            let guard = self.cache.read().unwrap();
+            let Some(state) = guard.get(session_key) else {
+                return Ok(ResumeVerificationResult {
+                    can_resume: true,
+                    drift_detected: false,
+                    drifted_files: Vec::new(),
+                    completed_keys: Vec::new(),
+                    cached_results: BTreeMap::new(),
+                    last_step_index: -1,
+                });
+            };
+            let mut keys: Vec<String> = state.steps.keys().cloned().collect();
+            keys.sort();
+            let cached: BTreeMap<String, Value> = state
+                .steps
+                .iter()
+                .map(|(k, v)| (k.clone(), v.tool_result.clone()))
+                .collect();
+            (state.file_hashes.clone(), keys, cached, state.last_step_index)
+        };
+
         let mut drifted_files = Vec::new();
-        for (rel, expected_digest) in &state.file_hashes {
+        for (rel, expected_digest) in &expected_hashes {
             let current = compute_file_sha256(&self.workspace, rel)?;
             if &current != expected_digest {
                 drifted_files.push(rel.clone());
             }
         }
-        let mut completed_keys: Vec<String> = state.steps.keys().cloned().collect();
-        completed_keys.sort();
-        let cached_results: BTreeMap<String, Value> = state
-            .steps
-            .iter()
-            .map(|(k, v)| (k.clone(), v.tool_result.clone()))
-            .collect();
         let drift_detected = !drifted_files.is_empty();
         Ok(ResumeVerificationResult {
             can_resume: !drift_detected,
@@ -243,18 +402,24 @@ impl IdempotentCheckpointStore {
             drifted_files,
             completed_keys,
             cached_results,
-            last_step_index: state.last_step_index,
+            last_step_index,
         })
     }
 
     pub fn clear_session(&self, session_key: &str) -> io::Result<bool> {
-        let path = self.session_path(session_key);
-        if path.exists() {
-            std::fs::remove_file(path)?;
-            Ok(true)
-        } else {
-            Ok(false)
+        self.cache.write().unwrap().remove(session_key);
+        let mut removed = false;
+        let wal = self.wal_session_path(session_key);
+        if wal.exists() {
+            std::fs::remove_file(wal)?;
+            removed = true;
         }
+        let legacy = self.legacy_session_path(session_key);
+        if legacy.exists() {
+            std::fs::remove_file(legacy)?;
+            removed = true;
+        }
+        Ok(removed)
     }
 }
 
@@ -486,5 +651,49 @@ mod tests {
 
         shadow.restore_snapshot(&snap1.commit_id).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "v1\n");
+    }
+
+    #[test]
+    fn wal_handles_many_steps_and_reloads_after_restart() {
+        let ws = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let f = ws.path().join("tracked.txt");
+        std::fs::write(&f, "initial\n").unwrap();
+
+        {
+            let store = IdempotentCheckpointStore::new(ws.path(), store_dir.path());
+            for i in 0..200 {
+                store
+                    .record_step(
+                        "sess-wal",
+                        i,
+                        &format!("step-{i}"),
+                        "write_file",
+                        json!({"i": i}),
+                        &[],
+                    )
+                    .unwrap();
+            }
+            assert_eq!(store.track_files("sess-wal", &["tracked.txt".into()]).unwrap(), 1);
+            // Second track with no change is a no-op.
+            assert_eq!(store.track_files("sess-wal", &["tracked.txt".into()]).unwrap(), 0);
+            assert_eq!(
+                store.get_cached_result("sess-wal", "step-150").unwrap(),
+                Some(json!({"i": 150}))
+            );
+        }
+
+        // Fresh instance simulates process restart and replays WAL.
+        let reloaded = IdempotentCheckpointStore::new(ws.path(), store_dir.path());
+        assert_eq!(
+            reloaded.get_cached_result("sess-wal", "step-199").unwrap(),
+            Some(json!({"i": 199}))
+        );
+        assert!(reloaded.verify_resume("sess-wal").unwrap().can_resume);
+
+        std::fs::write(&f, "modified!\n").unwrap();
+        let drifted = reloaded.verify_resume("sess-wal").unwrap();
+        assert!(drifted.drift_detected);
+        assert_eq!(drifted.drifted_files, vec!["tracked.txt"]);
     }
 }

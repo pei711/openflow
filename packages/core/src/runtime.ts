@@ -274,6 +274,12 @@ export class OpenFlowRuntime {
       }
       this.histories.set(sessionKey, history);
 
+      // Single lightweight hash-only checkpoint RPC per turn so read files remain
+      // drift-protected without issuing 2 heavy RPCs per read-only tool call.
+      if (touchedFiles.size > 0) {
+        await this.engine.trackFiles(sessionKey, [...touchedFiles]);
+      }
+
       // 5. Persist summary, shadow-git snapshot, and trajectory JSONL.
       await this.engine.appendSummary({
         session_key: sessionKey,
