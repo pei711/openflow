@@ -1,0 +1,25 @@
+{
+  "name": "openflow",
+  "version": "0.1.0",
+  "private": true,
+  "description": "TypeScript + Rust Agent Runtime & Harness",
+  "license": "Apache-2.0",
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build:rust": "cargo build --workspace --release",
+    "build:ts": "npm run build --workspace=@openflow/core && npm run build --workspace=@openflow/cli",
+    "build": "cargo build --workspace --release && npm run build:ts",
+    "typecheck": "npm run typecheck --workspaces",
+    "test:rust": "cargo test --workspace",
+    "test:ts": "vitest run",
+    "test": "cargo test --workspace && vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2",
+    "vitest": "^3.0.0"
+  }
+}

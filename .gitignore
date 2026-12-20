@@ -1,0 +1,33 @@
+# Rust build artifacts
+/target/
+**/target/
+
+# Node.js / TypeScript
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+*.tsbuildinfo
+
+# OpenFlow runtime state
+.openflow/
+**/.openflow/
+
+# Credentials & env
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.crt
+*.p12
+secrets.yaml
+secrets.yml
+
+# Logs & OS junk
+*.log
+logs/
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

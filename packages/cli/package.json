@@ -1,0 +1,15 @@
+{
+  "name": "@openflow/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "openflow": "./dist/cli.js"
+  },
+  "dependencies": {
+    "@openflow/core": "0.1.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  }
+}
